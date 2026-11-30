@@ -1,8 +1,8 @@
-name: Sync upstream every 6 hours
+name: Sync upstream every day
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 20 * * *"
   workflow_dispatch:
 
 jobs:
