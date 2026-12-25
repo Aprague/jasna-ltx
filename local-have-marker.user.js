@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         本地已有标记 · Local Have Marker
 // @namespace    jlq-local-marker
-// @version      1.8
+// @version      1.12
 // @description  导入本地 txt（一行一个视频名/番号），浏览任何网站时，把名单里已有的视频名染上淡红底色，用来一眼看出「本地已下载」
 // @author       you
 // @match        *://*/*
@@ -32,7 +32,8 @@
  * 所以只能在导入那一刻拿到文件内容，之后一律用存在脚本存储里的副本。
  *
  * 扫描开销上限（写死在常量里，页面再怪也不该把标签页拖死）：
- *   - 一轮最多走 NODE_BUDGET 个文本节点、最多占主线程 PASS_MS 毫秒，没扫完的下一轮接着扫；
+ *   - 扫描分两段接力：结构遍历（一轮最多 STRUCT_BUDGET 个节点）和正则比对（一轮最多 MATCH_MS 毫秒），
+ *     两个游标都记住断点，下一轮从断点接着走，绝不会像早先那样每轮都在同一个地方超时、永远扫不到列表区；
  *   - 页面一直改个不停就退避到最长 4 秒一轮；标签页在后台时完全不扫，切回来再扫。
  *   - 早先版本为了判断"是不是可编辑区域"给每个元素跑 closest('[contenteditable]')，
  *     在 CSDN 那种节点多层级深的页面上直接把主线程吃死。现在不改 DOM 了，这个判断连同整条路径都删掉了。
@@ -61,7 +62,6 @@
   const CHUNK = 180000;      // 单个存储键最长多少字符，超出分片存（万条名单也放得下）
   const MAX_LITERALS = 1500; // 整行文本比对最多多少条，太多会让正则变慢
   const MIN_LITERAL = 4;     // 短于 4 个字符的整行不当作文本比对，避免「人」「电影」这种误标
-  const NODE_BUDGET = 5000;  // 单轮最多扫多少个文本节点
   const PASS_MS = 55;        // 单轮最多占主线程多少毫秒，超了下一轮接着扫，绝不把页面拖死
   const DEBOUNCE = 350;      // DOM 安静多久后扫一次
   const DEBOUNCE_MAX = 4000; // 页面一直改个不停时，最多退避到多久扫一次
@@ -72,9 +72,9 @@
     codeMode: true,      // 提取番号比对
     keepLines: false,    // 含番号的行是否也保留整行做文本比对
     ignoreCase: true,
-    color: '#ff3b30',    // 淡红底的基色，透明度另外加
+    color: '#ffd9d6',    // 底色，直接用你选的颜色，不再叠透明度
     fab: true,           // 右下角那颗小圆钮显不显示（不显示还能用 Alt+Shift+L 开面板）
-    hostDefault: true,   // 新域名默认开不开
+    hostDefault: false,   // 新域名默认开不开
     sites: {},           // 域名 -> true/false，单独覆盖默认值
   };
 
@@ -134,7 +134,7 @@
     const raw = store.get(K.cfg, '');
     let o = {};
     try { o = raw ? JSON.parse(raw) : {}; } catch (e) { o = {}; }
-    delete o.badge; delete o.mode; delete o.marker;   // 早期版本留下的设置项，现在没有对应功能了
+    delete o.badge; delete o.mode; delete o.marker; delete o.outline;   // 早期版本留下的设置项，现在没有对应功能了
     return Object.assign({}, DEFAULTS, o, { sites: Object.assign({}, DEFAULTS.sites, o.sites || {}) });
   })();
 
@@ -179,7 +179,7 @@
     }
   }
 
-  let idx = null;   // { codes:Set, litRe:RegExp|null, firstChars:Set, nLines, nCodes, overflow }
+  let idx = null;   // { codes:Set, litRe:RegExp|null, pairs:Set, nLines, nCodes, overflow }
 
   function buildIndex(raw) {
     const codes = new Set();
@@ -204,16 +204,16 @@
     lits = lits.slice(0, MAX_LITERALS);
 
     let litRe = null;
-    const firstChars = new Set();
+    const pairs = new Set();                     // 每条文本名单的头两个字，用来在跑大正则前先筛掉八成节点
     if (lits.length) {
       const src = lits.map(function (s) {
         return s.split(/[\s　]+/).filter(Boolean).map(escRe).join('[\\s　]+');
       }).join('|');
       try { litRe = new RegExp(src, cfg.ignoreCase ? 'gi' : 'g'); } catch (e) { litRe = null; }
-      lits.forEach(function (s) { firstChars.add(cfg.ignoreCase ? s[0].toLowerCase() : s[0]); });
+      lits.forEach(function (s) { pairs.add(cfg.ignoreCase ? s.slice(0, 2).toLowerCase() : s.slice(0, 2)); });
     }
 
-    idx = { codes: codes, litRe: litRe, firstChars: firstChars, nLines: nLines, nCodes: codes.size, overflow: overflow };
+    idx = { codes: codes, litRe: litRe, pairs: pairs, nLines: nLines, nCodes: codes.size, overflow: overflow };
     return idx;
   }
 
@@ -223,13 +223,12 @@
     return false;
   }
 
-  // 便宜的预筛：文本里连名单中任何一个首字符都没有，就不跑大正则
+  // 便宜的预筛：文本里连名单里任何一条的头两个字都没出现，就不值得跑那条大正则。
+  // 之前只用首字符，可中文/日文标题的首字翻来覆去就那几十个，等于没筛
   function prefilterOk(text) {
-    if (!idx.litRe) return false;
-    for (let i = 0; i < text.length; i++) {
-      const c = cfg.ignoreCase ? text[i].toLowerCase() : text[i];
-      if (idx.firstChars.has(c)) return true;
-    }
+    if (!idx.litRe || !idx.pairs.size) return false;
+    const t = cfg.ignoreCase ? text.toLowerCase() : text;
+    for (let i = 0; i + 1 < t.length; i++) if (idx.pairs.has(t.substr(i, 2))) return true;
     return false;
   }
 
@@ -261,24 +260,67 @@
   // ============================================================
   // 3. 高亮：只加区间，不动 DOM
   // ============================================================
-  let hitCount = 0, ranges = [];
-  let t0 = 0, nodesLeft = 0, bailed = false, backoff = DEBOUNCE, timer = null;
+  // 扫描是"接力式"的：结构游标和比对游标各自记住走到哪儿，一轮没扫完下一轮从断点继续。
+  // 之前每轮都从头重扫，在这种几千个节点的页面上等于每轮都在同一个地方超时，
+  // 结果列表区永远排不到，表现就是"面板说在扫、卡片却不涂色"。
+  let hitCount = 0, bailed = false, backoff = DEBOUNCE, timer = null, t0 = 0;
   const outOfTime = () => (Date.now() - t0) > PASS_MS;
   const canHighlight = () => !!(window.CSS && CSS.highlights && typeof Highlight === 'function');
 
-  function collect(node) {
-    const text = node.nodeValue;
-    if (!text || text.length < 3) return;
-    const hits = findHits(text);
+  const STRUCT_BUDGET = 4000;   // 一轮最多为结构遍历看多少个节点
+  const MATCH_MS = 40;          // 一轮最多花多少毫秒跑匹配正则
+  let wf = null;                // 跨轮次活着的 TreeWalker，别每次重建
+  let queue = [], qi = 0, inQ = null;
+  let pending = [], inPending = null;   // 文本改过、需要重算的节点（游标只往前走，光靠队列会漏掉改过的）
+  let done = new WeakMap();     // 节点 → { t: 比对时用的文本, r: 区间数组 }，文本没变就不重跑正则
+  let hl = null;                // 常驻 Highlight 对象，加/减区间都在它身上做
+
+  function walker() { wf = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: acceptNode }); }
+
+  function markDirty(node) {
+    if (!inPending) inPending = new WeakSet();
+    if (inPending.has(node)) return;
+    inPending.add(node); pending.push(node);
+    kick();
+  }
+
+  function ensureHL() { if (!hl) { hl = new Highlight(); CSS.highlights.set(HLT, hl); } return hl; }
+
+  function rangesOf(node, hits) {
+    const out = [];
     for (let i = 0; i < hits.length; i++) {
       try {
         const r = document.createRange();
         r.setStart(node, hits[i][0]);
         r.setEnd(node, hits[i][1]);
-        ranges.push(r);
-        hitCount++;
-      } catch (e) {}                                   // 节点正好被移走，丢掉这一个就行
+        out.push(r);
+      } catch (e) {}                                     // 节点正好被移走，丢掉这一个就行
     }
+    return out;
+  }
+
+  // 整篇走完一遍时收尾：剔掉已经不在文档里的节点和它们的高亮，然后从头再走
+  function endSweep() {
+    const keep = [], set = new Set();
+    for (let i = 0; i < queue.length; i++) if (queue[i].isConnected !== false) { keep.push(queue[i]); set.add(queue[i]); }
+    queue = keep; inQ = set; qi = 0;
+    const pk = [], ps = new WeakSet();
+    for (let i = 0; i < pending.length; i++) if (pending[i].isConnected !== false && !ps.has(pending[i])) { pk.push(pending[i]); ps.add(pending[i]); }
+    pending = pk; inPending = ps;
+    if (hl) {
+      hl.clear(); hitCount = 0;
+      for (let i = 0; i < queue.length; i++) {
+        const rec = done.get(queue[i]);
+        if (rec && rec.r) { for (let j = 0; j < rec.r.length; j++) hl.add(rec.r[j]); hitCount += rec.r.length; }
+      }
+    }
+    walker();
+  }
+
+  // 名单换了 / 设置换了：缓存的比对结果全都不作数，整个推倒
+  function resetAll() {
+    queue = []; qi = 0; inQ = new Set(); pending = []; inPending = new WeakSet(); done = new WeakMap(); wf = null; hitCount = 0;
+    if (hl) hl.clear();
   }
 
   function acceptNode(node) {
@@ -293,40 +335,59 @@
     return NodeFilter.FILTER_ACCEPT;
   }
 
-  /** 深度遍历文本节点；返回 true 表示这轮没扫完（超预算/超时），得留到下一轮 */
-  function walk(root, visit) {
-    if (!root) return false;
-    const wf = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: acceptNode });
-    let n = wf.currentNode, seen = 0;
-    while (n) {
-      if (n.nodeType === 3) {
-        if (--nodesLeft < 0) return true;
-        visit(n);
-        if ((++seen & 31) === 31 && outOfTime()) return true;    // 每 32 个节点看一次表，够勤又不费
-      }
-      n = wf.nextNode();
-    }
-    return false;
-  }
-
-  function paint() {
-    if (!canHighlight()) return;
-    const h = new Highlight();
-    for (let i = 0; i < ranges.length; i++) h.add(ranges[i]);    // 不用 apply/spread，避免 Class constructor 报错
-    CSS.highlights.set(HLT, h);                                  // 整组替换，旧的区间随节点消失自动失效
-  }
-
   /** 一轮扫描。force = 连"后台标签页不干活"这条也让路（从油猴菜单点开面板时用） */
   function scan(force) {
     if (!hostOk() || cfg.paused || !idx) return;
     if (!canHighlight()) { updateBadge(); return; }              // 浏览器不支持就不折腾
     if (document.hidden && !force) return;                       // 后台标签页不干活
-    if (!idx.codes.size && !idx.litRe) { ranges = []; hitCount = 0; paint(); updateBadge(); return; }   // 名单空着：清掉上一轮的高亮，一个节点都不必看
+    if (!document.body) return;
+    if (!idx.codes.size && !idx.litRe) { resetAll(); updateBadge(); return; }   // 名单空着：清空高亮就走
 
-    bailed = false; t0 = Date.now(); nodesLeft = NODE_BUDGET;
-    ranges = []; hitCount = 0;                                   // 换新数组，旧的交给引擎回收
-    if (document.body) bailed = walk(document.body, collect);
-    paint();
+    if (!wf) walker();
+    if (!inQ) inQ = new Set();
+    bailed = false;
+
+    // ① 结构：从上次断的地方接着找文本节点。已经见过的节点顺手比一下文本变没变，
+    //    变了就丢进 dirty —— 光靠游标往前扫会漏掉"原地改文字"的节点（SPA 改标题就是这种）
+    t0 = Date.now();
+    let guard = STRUCT_BUDGET, n;
+    while (guard-- > 0) {
+      n = wf.nextNode();
+      if (!n) { endSweep(); break; }                             // 走到末尾，收尾后从头再来
+      if (n.nodeType === 3) {
+        if (!inQ.has(n)) { inQ.add(n); queue.push(n); }
+        else { const rec = done.get(n); if (rec && rec.t !== n.nodeValue) markDirty(n); }
+      }
+      if ((guard & 255) === 0 && outOfTime()) { bailed = true; break; }
+    }
+    if (guard <= 0) bailed = true;
+
+    // ② 比对：先处理刚改过文本的节点（用户改的那一下要立刻见效），再清结构队列。
+    //    扫到哪儿高亮就出到哪儿，没算过或文本变过的才算
+    const m0 = Date.now();
+    let list = pending, i = 0;
+    if (pending.length) { pending = []; inPending = new WeakSet(); }
+    for (;;) {
+      while (i < list.length) {
+        const node = list[i++];
+        const text = node.nodeValue;
+        if (text && text.length > 2) {
+          const rec = done.get(node);
+          if (!rec || rec.t !== text) {
+            const hits = findHits(text), r = hits.length ? rangesOf(node, hits) : null;
+            done.set(node, { t: text, r: r });
+            if (rec && rec.r) { if (hl) for (let j = 0; j < rec.r.length; j++) hl.remove(rec.r[j]); hitCount -= rec.r.length; }
+            if (r) { const h = ensureHL(); for (let j = 0; j < r.length; j++) h.add(r[j]); hitCount += r.length; }
+          }
+        }
+        if ((i & 31) === 0 && Date.now() - m0 > MATCH_MS) { bailed = true; break; }
+      }
+      if (list === queue) qi = i;                                // 结构队列的游标每轮都要写回，不然下一轮又从头比一遍
+      if (bailed) { if (list === pending) pending = list.slice(i); break; }
+      if (list === pending) { list = queue; i = qi; continue; }
+      break;
+    }
+    if (hitCount < 0) hitCount = 0;
     backoff = bailed ? Math.min(DEBOUNCE_MAX, Math.round(backoff * 2)) : DEBOUNCE;   // 扫不完就退避，别追着页面硬扫
     updateBadge();
   }
@@ -346,11 +407,12 @@
   const STYLE = `
 #${UI_ID}{position:fixed;z-index:2147483647;right:0;bottom:0;font:13px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#eaeaea}
 #${UI_ID} *{box-sizing:border-box}
-#${UI_ID} .${NS}-fab{position:fixed;right:12px;bottom:12px;width:30px;height:30px;border-radius:50%;border:0;cursor:pointer;background:#1b1c20;color:var(--jlq-c,#ff3b30);font-size:13px;line-height:1;box-shadow:0 3px 10px #0007;display:flex;align-items:center;justify-content:center}
-#${UI_ID} .${NS}-fab.off{color:#6b6d75}
+#${UI_ID} .${NS}-fab{position:fixed;right:10px;bottom:10px;border:0;background:none;box-shadow:none;cursor:pointer;color:#ff5b52;font-size:15px;line-height:1;display:flex;align-items:center;justify-content:center;padding:2px 5px}
+#${UI_ID} .${NS}-fab:hover{opacity:.7}
+#${UI_ID} .${NS}-fab.off{color:#8a8c94}
 #${UI_ID}.nofab .${NS}-fab{display:none}
 #${UI_ID}.nofab .${NS}-panel{bottom:12px}
-#${UI_ID} .${NS}-fab b{position:absolute;top:-3px;right:-4px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:var(--jlq-c,#ff3b30);color:#fff;font-size:9px;line-height:14px;text-align:center}
+#${UI_ID} .${NS}-fab b{position:absolute;top:-2px;right:-4px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:#ff5b52;color:#fff;font-size:9px;line-height:14px;text-align:center}
 #${UI_ID} .${NS}-panel{position:fixed;right:12px;bottom:48px;width:min(410px,calc(100vw - 24px));max-height:min(72vh,560px);display:none;flex-direction:column;background:#16171a;border:1px solid #2c2d33;border-radius:12px;box-shadow:0 10px 40px #000b;overflow:hidden}
 #${UI_ID}.open .${NS}-panel{display:flex}
 #${UI_ID} .${NS}-hd{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #2c2d33;background:#1b1c20}
@@ -399,7 +461,7 @@
     ui.innerHTML =
       '<button class="' + NS + '-fab" title="本地已有标记（Alt+Shift+L）">★<b>0</b></button>' +
       '<div class="' + NS + '-panel">' +
-        '<div class="' + NS + '-hd"><strong>本地已有标记</strong><span>v1.8 · ' + location.hostname + '</span><button class="' + NS + '-x" type="button">×</button></div>' +
+        '<div class="' + NS + '-hd"><strong>本地已有标记</strong><span>v1.12 · ' + location.hostname + '</span><button class="' + NS + '-x" type="button">×</button></div>' +
         '<div class="' + NS + '-bd">' +
           '<p class="' + NS + '-tip">一行一个视频名。含番号（SONE-846 / ssis001 / xxx@SONE-846-C.mp4）的行按番号比对，只认字母段＋数字段。<br>名单导入后存在脚本里，不用每次选文件；改了本地 txt 就再点一次「导入 txt」整份覆盖，一次选多个文件会拼起来一起覆盖。</p>' +
           '<div class="' + NS + '-row">' +
@@ -544,7 +606,7 @@
   }
 
   function applyCfg() {
-    document.documentElement.style.setProperty('--jlq-c', cfg.color);
+    document.documentElement.style.setProperty('--jlq-c', markColor());
     paintHighlightStyle();
     if (fab) fab.classList.toggle('off', !!cfg.paused || !hostOk() || !canHighlight());
     if (ui) ui.classList.toggle('nofab', !cfg.fab);
@@ -560,7 +622,12 @@
     if (!cfg.fab) toast('圆钮已隐藏：要开面板按 Alt+Shift+L，或在这里选「显示右下角圆钮」');
   }
 
-  // ::highlight() 里 var() 不一定解析得了，所以颜色写成字面值单独放一个 style，改颜色只换它
+  // 颜色可能被手改坏（设置是从存储里读的），统一在这儿挡一道，别让坏值把样式串整个弄废
+  function markColor() { return /^#[0-9a-fA-F]{6}$/.test(cfg.color) ? cfg.color : '#ffd9d6'; }
+
+  // ::highlight() 里 var() 不一定解析得了，所以颜色写成字面值单独放一个 style，改颜色时只换它。
+  // 只写 background-color：outline / border / box-shadow 都在这条规则里被浏览器丢掉，
+  // text-decoration 上下线 + text-shadow 描字实测糊字，所以描边这条路整个放弃了
   function paintHighlightStyle() {
     let s = document.getElementById(NS + '-dyn');
     if (!s) {
@@ -568,8 +635,7 @@
       s.id = NS + '-dyn';
       (document.head || document.documentElement).appendChild(s);
     }
-    const c = /^#[0-9a-fA-F]{6}$/.test(cfg.color) ? cfg.color : '#ff3b30';
-    s.textContent = '::highlight(' + HLT + '){background-color:' + c + '33}';   // 33 ≈ 20% 透明度，淡红底
+    s.textContent = '::highlight(' + HLT + '){background-color:' + markColor() + '}';
   }
 
   function render() {                   // 打开面板时补扫一轮，顺手把统计那行写出来
@@ -592,7 +658,7 @@
     if (!canHighlight()) s += ' · <b>这浏览器不支持高亮 API，标记不会生效</b>';
     else if (!hostOk()) s += ' · <b>本站已关闭</b>';
     else if (cfg.paused) s += ' · <b>已暂停</b>';
-    if (bailed) s += ' · 页面变动太频繁，<b>已降频到 ' + Math.round(backoff / 100) / 10 + ' 秒一轮</b>';
+    if (bailed) s += ' · 页面较大，已扫到 <b>' + (queue.length ? Math.round(qi * 100 / queue.length) : 100) + '%</b>，' + Math.round(backoff / 100) / 10 + ' 秒后接着扫';
     if (idx && idx.overflow) s += '（整行比对超出 ' + idx.overflow + ' 条未参与）';
     if (s !== lastStat) { lastStat = s; stat.innerHTML = s; }
   }
@@ -640,6 +706,7 @@
     const next = String(text || '');
     saveNames(next);
     buildIndex(next);
+    resetAll();                     // 比对结果缓存是按旧名单算的，全都不作数了
     fullScan();
     const n = next.split('\n').filter(function (s) { return s.trim() && s.trim()[0] !== '#'; }).length;
     toast('名单已更新：' + n + ' 条，本页命中 ' + hitCount + ' 处');
@@ -697,9 +764,9 @@
       if (cfg.paused || !hostOk()) return;
       for (let i = 0; i < recs.length; i++) {
         const r = recs[i];
-        if (r.type === 'childList' && r.target && (r.target.id === UI_ID || (r.target.closest && r.target.closest('#' + UI_ID)))) continue;   // 面板自己的变动不用重扫
+        if (r.target && (r.target.id === UI_ID || (r.target.closest && r.target.closest('#' + UI_ID)))) continue;   // 面板自己的变动不用管
+        if (r.type === 'characterData' && r.target && r.target.nodeType === 3) markDirty(r.target);              // 只改了文字，标脏就够
         kick();
-        return;                                        // 反正整轮重建，攒不攒都一样，走一个就够
       }
     });
     mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
@@ -726,9 +793,9 @@
     window.jlq = {
       cfg: cfg,
       scan: fullScan,
-      stat: function () { return { lines: idx.nLines, codes: idx.nCodes, hits: hitCount, hostOk: hostOk(), supported: canHighlight(), backoff: backoff, bailed: bailed }; },
+      stat: function () { return { lines: idx.nLines, codes: idx.nCodes, hits: hitCount, hostOk: hostOk(), supported: canHighlight(), backoff: backoff, bailed: bailed, nodes: queue.length, prog: queue.length ? Math.round(qi * 100 / queue.length) : 100 }; },
       test: function (s) { return findHits(String(s)).map(function (r) { return [r[0], r[1], String(s).slice(r[0], r[1])]; }); },
-      load: function (text) { buildIndex(String(text)); fullScan(); return idx.nLines; },
+      load: function (text) { buildIndex(String(text)); resetAll(); fullScan(); return idx.nLines; },
     };
   } catch (e) {}
 })();
