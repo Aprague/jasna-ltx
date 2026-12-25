@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         本地已有标记 · Local Have Marker
 // @namespace    jlq-local-marker
-// @version      1.12
+// @version      1.13
 // @description  导入本地 txt（一行一个视频名/番号），浏览任何网站时，把名单里已有的视频名染上淡红底色，用来一眼看出「本地已下载」
 // @author       you
 // @match        *://*/*
@@ -19,7 +19,8 @@
  *   1. Tampermonkey 装好本脚本，随便打开一个网页：右下角有小圆钮（不想要可以在设置里或油猴菜单里关掉，
  *      之后用 Alt+Shift+L 开面板）；插件菜单里还有「显示／隐藏右下角圆钮」「暂停标记」「重新扫描本页」。
  *   2. 点「导入 txt」选本地文件（一行一个视频名，编码 UTF-8 / GBK 都能读），名单存进脚本存储，
- *      以后不用再选文件；改了本地 txt 就再点一次导入（整份覆盖）。「查看名单」能看已经导入了什么，
+ *      以后不用再选文件。导入是追加 + 按行去重，多份清单可以一份一份加；要全新导入就先点
+ *      「清空名单」再导。「查看名单」能看已经导入了什么，
  *      上万条也是密集排布 + 一次铺 2000 条，不会卡。
  *   3. 之后打开 Jasna-LTX 资源库或别的站，名单里有的视频名就带上淡红底色。
  *
@@ -461,11 +462,11 @@
     ui.innerHTML =
       '<button class="' + NS + '-fab" title="本地已有标记（Alt+Shift+L）">★<b>0</b></button>' +
       '<div class="' + NS + '-panel">' +
-        '<div class="' + NS + '-hd"><strong>本地已有标记</strong><span>v1.12 · ' + location.hostname + '</span><button class="' + NS + '-x" type="button">×</button></div>' +
+        '<div class="' + NS + '-hd"><strong>本地已有标记</strong><span>v1.13 · ' + location.hostname + '</span><button class="' + NS + '-x" type="button">×</button></div>' +
         '<div class="' + NS + '-bd">' +
-          '<p class="' + NS + '-tip">一行一个视频名。含番号（SONE-846 / ssis001 / xxx@SONE-846-C.mp4）的行按番号比对，只认字母段＋数字段。<br>名单导入后存在脚本里，不用每次选文件；改了本地 txt 就再点一次「导入 txt」整份覆盖，一次选多个文件会拼起来一起覆盖。</p>' +
+          '<p class="' + NS + '-tip">一行一个视频名。含番号（SONE-846 / ssis001 / xxx@SONE-846-C.mp4）的行按番号比对，只认字母段＋数字段。<br>名单导入后存在脚本里，不用每次选文件；一次选多个文件会一起加进来。导入是**追加**，重复的行会自动跳过；想从零开始就先点「清空名单」再导入。</p>' +
           '<div class="' + NS + '-row">' +
-            '<button type="button" data-act="import">导入 txt</button>' +
+            '<button type="button" data-act="import" title="追加导入：加到已有名单后面，重复的行自动跳过。想从零开始就先点「清空名单」">导入 txt</button>' +
             '<button type="button" data-act="list">查看名单</button>' +
             '<button type="button" data-act="export">导出 txt</button>' +
             '<button type="button" data-act="clear">清空名单</button>' +
@@ -582,7 +583,7 @@
       if (act === 'import') fileIn.click();
       else if (act === 'list') openList();
       else if (act === 'export') exportTxt();
-      else if (act === 'clear') { if (confirm('清空本地名单？（只清脚本里存的副本，不动你的 txt 文件）')) commit(''); }
+      else if (act === 'clear') { if (confirm('清空本地名单？（只清脚本里存的副本，不动你的 txt 文件）')) commit('', 'replace'); }
       else if (act === 'pause') setPaused(!cfg.paused);
     });
     if (btn.dataset.act === 'pause') btn.textContent = cfg.paused ? '继续' : '暂停';
@@ -701,15 +702,32 @@
     commit(parts.join('\n'));
   }
 
-  /** 整份覆盖：导入本来就是"以本地 txt 为准"，不做追加合并，免得新旧混一起说不清 */
-  function commit(text) {
-    const next = String(text || '');
+  /** 默认 merge = 往已有名单后面追加，重复的行跳过；只有「清空名单」走 replace 整个换掉。
+   *  这样"手上有好几份清单，一份一份加进来"是安全的，不会一不小心把之前的冲掉 */
+  function commit(text, mode) {
+    let next = String(text || ''), fresh = 0;
+    if (mode !== 'replace') {
+      const before = loadNames();
+      const seen = new Set();
+      before.split('\n').forEach(function (s) { const t = s.trim(); if (t && t[0] !== '#' && t[0] !== ';') seen.add(t); });
+      const add = [];
+      next.split('\n').forEach(function (line) {
+        const t = line.trim();
+        if (!t || t[0] === '#' || t[0] === ';' || seen.has(t)) return;
+        seen.add(t); add.push(t);
+      });
+      fresh = add.length;
+      next = before.replace(/\n+$/, '') + (add.length ? '\n' + add.join('\n') : '');
+    }
     saveNames(next);
     buildIndex(next);
     resetAll();                     // 比对结果缓存是按旧名单算的，全都不作数了
     fullScan();
-    const n = next.split('\n').filter(function (s) { return s.trim() && s.trim()[0] !== '#'; }).length;
-    toast('名单已更新：' + n + ' 条，本页命中 ' + hitCount + ' 处');
+    const n = idx.nLines;
+    toast(mode === 'replace' ? (n ? '名单已清空后重建：' + n + ' 条' : '名单已清空')
+          : fresh ? '新增 ' + fresh + ' 条，合计 ' + n + ' 条，本页命中 ' + hitCount + ' 处'
+                  : '没有新条目，名单还是 ' + n + ' 条');
+    return fresh;
   }
 
   function exportTxt() {
