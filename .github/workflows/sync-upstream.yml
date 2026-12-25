@@ -1,0 +1,108 @@
+# 每 3 小时把上游（被 fork 的仓库）的默认分支合进来，效果等于页面上点「Sync fork」：
+#   - 上游有新提交、而我们这边没动过 → 直接 fast-forward
+#   - 两边都有新提交（比如自己的改动）→ 生成一个 merge commit，两边内容都保住
+#   - 上游没有新东西 → 什么都不做，不产生空提交
+#   - 合不动（真有冲突）→ 回滚并保持原样，把任务标成失败，你会收到 GitHub 的失败邮件
+# 注意：只用 GITHUB_TOKEN 往自己的 origin 推，全程不出现任何 force push / reset --hard。
+name: 同步上游分支
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'     # 每 3 小时一次（GitHub 用的是 UTC，且计划任务偶发会延迟十几分钟）
+  workflow_dispatch: {}        # 也可以随时手动点一次
+
+permissions:
+  contents: write              # 要往自己的仓库推合并结果
+
+concurrency:                   # 别让两次同步叠在一起跑
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出自己的仓库
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          # 合并要找到分叉点（merge base），所以必须把完整提交历史拉下来；
+          # 只拉最新几个提交会导致 git 认为两条历史"没有共同祖先"而合不上
+          fetch-depth: 0
+          # 这个仓库每 6 小时就多一版 14MB 的 data/movies.json，全量 clone 会越滚越大。
+          # blobless 只先取提交/目录树，等合并真要用到哪个文件再取那个 blob。
+          # 老版本的 checkout 不认这个 input，最多给个警告并退回全量 clone，不影响正确性
+          filter: blob:none
+
+      - name: 确认是谁在上游
+        id: up
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # 想指定别的上游就在仓库 Settings → Secrets and variables → Actions → Variables 里
+          # 新建 UPSTREAM = 所有者/仓库名，比如 qun950303/jasna-ltx；不填就自动取本仓库的 fork 来源
+          UPSTREAM: ${{ vars.UPSTREAM }}
+        run: |
+          set -euo pipefail
+          slug="${UPSTREAM:-}"
+          branch="${UPSTREAM_BRANCH:-}"
+
+          if [ -z "$slug" ]; then
+            # 不是 fork 的话 parent 就是 null，这里要明说，别让人对着一个静默退出的任务猜
+            slug=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // empty')
+            if [ -z "$slug" ]; then
+              echo "这个仓库不是任何仓库的 fork，查不到上游。"
+              echo "要么在本仓库 Settings → Secrets and variables → Actions → Variables 里加 UPSTREAM=所有者/仓库名，要么把这个 workflow 删掉。"
+              exit 1
+            fi
+          fi
+
+          if [ -z "$branch" ]; then
+            branch=$(gh api "repos/$slug" --jq '.default_branch')
+          fi
+
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "UPSTREAM_URL=https://github.com/$slug.git" >> "$GITHUB_ENV"
+          echo "UP_BRANCH=$branch" >> "$GITHUB_ENV"
+          echo "TARGET_BRANCH=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          echo "上游：$slug 的 $branch 分支 → 合进本仓库的 $GITHUB_REF_NAME"
+
+      - name: 合并上游
+        env:
+          UPSTREAM_URL: ${{ env.UPSTREAM_URL }}
+          UP_BRANCH: ${{ env.UP_BRANCH }}
+          TARGET_BRANCH: ${{ env.TARGET_BRANCH }}
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # 上游是公开仓库，匿名 fetch 就行，不用另外配 token
+          git fetch --no-tags --quiet "$UPSTREAM_URL" "$UP_BRANCH"
+
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "上游没有新东西，本次什么都不做。"
+            echo "- 上游没有新提交，未做任何改动。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 上游比我们先有的提交数，要在合并之前数：合完之后它们就算得进 HEAD 了
+          got=$(git rev-list --count HEAD..FETCH_HEAD)
+
+          # 普通 merge：能 fast-forward 就 fast-forward，两边都改过就自动建 merge commit，
+          # 这跟页面上点 Sync fork 的行为一致，也不需要 --force
+          if ! git merge --no-edit FETCH_HEAD; then
+            files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            git merge --abort                      # 有冲突就整个退回去，绝不留半合状态
+            echo "合不上，已回滚，仓库保持原样。冲突文件：${files:-（未列出）}"
+            echo "### 上游同步失败：有冲突" >> "$GITHUB_STEP_SUMMARY"
+            echo "已回滚，没有推送。冲突文件：${files}" >> "$GITHUB_STEP_SUMMARY"
+            echo "需要手动合一次：git fetch $UPSTREAM_URL $UP_BRANCH && git merge FETCH_HEAD" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          git push --quiet origin "HEAD:${TARGET_BRANCH}"
+
+          echo "已同步：并进来了 ${got} 个上游提交，推送到 ${TARGET_BRANCH}。"
+          echo "- 已把 ${UPSTREAM_URL##*/} 的 ${UP_BRANCH} 合进 ${TARGET_BRANCH}（${got} 个提交）并推送。" >> "$GITHUB_STEP_SUMMARY"
